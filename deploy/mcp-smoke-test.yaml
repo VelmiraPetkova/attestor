@@ -1,0 +1,43 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mcp-smoke-test
+  namespace: default
+spec:
+  restartPolicy: Never
+  containers:
+    - name: smoke
+      image: mcp-server:latest
+      imagePullPolicy: Never
+      command:
+        - /bin/sh
+        - -c
+        - |
+          set -e
+          echo "[entrypoint] starting MCP server in background..."
+          python /app/server.py &
+          SERVER_PID=$!
+          echo "[entrypoint] waiting 5s for server to be ready..."
+          sleep 5
+          echo "[entrypoint] running smoke test..."
+          python /app/smoke_test.py
+          EXIT_CODE=$?
+          kill $SERVER_PID 2>/dev/null || true
+          exit $EXIT_CODE
+      env:
+        - name: MAPPING_FILE
+          value: /config/mapping.yaml
+      volumeMounts:
+        - name: data
+          mountPath: /data
+        - name: config
+          mountPath: /config
+  volumes:
+    - name: data
+      hostPath:
+        path: /model/data
+        type: Directory
+    - name: config
+      hostPath:
+        path: /model
+        type: Directory
