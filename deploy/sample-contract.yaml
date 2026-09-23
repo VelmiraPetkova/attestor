@@ -1,0 +1,14 @@
+apiVersion: attestor.io/v1alpha1
+kind: AgentContract
+metadata:
+  name: demo
+  namespace: default
+spec:
+  subject: agent-07
+  capabilities:
+    - semantic-query
+  data:
+    semanticModel: sales-v3
+  guarantees:
+    - policy: pii-access
+    - policy: data-freshness
