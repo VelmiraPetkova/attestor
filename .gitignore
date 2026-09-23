@@ -1,0 +1,44 @@
+# Spec (local working document, never in git)
+SPEC.md
+
+# Go binaries and build artifacts
+operator/bin/
+bin/
+*.exe
+*.test
+*.out
+/tmp/
+exe/
+
+# Go module cache / workspace
+vendor/
+go.work.sum
+
+# kind / kubectl local artifacts
+*.kubeconfig
+kubeconfig
+.kube/
+kind-config*.yaml
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*.orig
+
+# asciinema / recordings — large files, committed separately if needed
+demo/recordings/*.cast
+demo/recordings/*.gif

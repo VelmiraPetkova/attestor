@@ -1,0 +1,4 @@
+## Append samples of your project ##
+resources:
+- attestor_v1alpha1_agentcontract.yaml
+# +kubebuilder:scaffold:manifestskustomizesamples
