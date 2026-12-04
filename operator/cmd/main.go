@@ -35,8 +35,9 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	attestorv1alpha1 "github.com/attestor/operator/api/v1alpha1"
-	"github.com/attestor/operator/internal/controller"
+	attestorv1alpha1 "github.com/VelmiraPetkova/attestor/operator/api/v1alpha1"
+	"github.com/VelmiraPetkova/attestor/operator/internal/controller"
+	"github.com/VelmiraPetkova/attestor/operator/internal/verifier"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -52,11 +53,12 @@ func init() {
 	// +kubebuilder:scaffold:scheme
 }
 
-func policyVerifierURL() string {
-	if v := os.Getenv("POLICY_VERIFIER_URL"); v != "" {
+// defaultOPAURL returns the OPA address from OPA_URL, or the in-cluster default.
+func defaultOPAURL() string {
+	if v := os.Getenv("OPA_URL"); v != "" {
 		return v
 	}
-	return "http://policy-verifier:8081/verify"
+	return "http://opa.opa-system.svc:8181"
 }
 
 // nolint:gocyclo
@@ -68,6 +70,7 @@ func main() {
 	var enableLeaderElection bool
 	var probeAddr string
 	var secureMetrics bool
+	var opaURL string
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -92,6 +95,8 @@ func main() {
 	opts := zap.Options{
 		Development: true,
 	}
+	flag.StringVar(&opaURL, "opa-url", defaultOPAURL(),
+		"Base URL of the OPA server that evaluates contract guarantees (env OPA_URL).")
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
@@ -190,10 +195,10 @@ func main() {
 	}
 
 	if err := (&controller.AgentContractReconciler{
-		Client:            mgr.GetClient(),
-		Scheme:            mgr.GetScheme(),
-		Recorder:          mgr.GetEventRecorderFor("agentcontract-controller"),
-		PolicyVerifierURL: policyVerifierURL(),
+		Client:   mgr.GetClient(),
+		Scheme:   mgr.GetScheme(),
+		Recorder: mgr.GetEventRecorderFor("agentcontract-controller"),
+		Verifier: verifier.NewOPA(opaURL),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "agentcontract")
 		os.Exit(1)

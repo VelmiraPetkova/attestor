@@ -32,7 +32,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
-	attestorv1alpha1 "github.com/attestor/operator/api/v1alpha1"
+	attestorv1alpha1 "github.com/VelmiraPetkova/attestor/operator/api/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
 
