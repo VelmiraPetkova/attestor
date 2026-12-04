@@ -110,7 +110,10 @@ func (r *AgentContractReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	} else {
 		reason, msg := failureSummary(results)
 		r.setValid(&contract, metav1.ConditionFalse, reason, msg)
-		// Persist the original replica count before scaling down, so it is never lost.
+		// Order matters: the original replica count is persisted before scaling down, so it
+		// is never lost. If the scale-down then fails, the error makes controller-runtime
+		// retry with backoff (not after the full interval); Withdrawn is already true, so
+		// the retry re-attempts the scale-down without overwriting OriginalReplicas.
 		if !contract.Status.Endpoint.Withdrawn {
 			original := replicasOf(scale)
 			contract.Status.Endpoint = attestorv1alpha1.EndpointStatus{Withdrawn: true, OriginalReplicas: &original}

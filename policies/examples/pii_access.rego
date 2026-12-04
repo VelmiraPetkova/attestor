@@ -22,11 +22,15 @@ touched contains r.name if {
 	r.name in pii_models
 }
 
-agent := input.subject.serviceAccountName if input.subject.serviceAccountName
+# The agent's identity: the ServiceAccount if set, otherwise the free-form ID.
+# Empty or missing identities fall back to "", which is never approved (fail-closed).
+default agent := ""
+
+agent := input.subject.serviceAccountName if input.subject.serviceAccountName != ""
 
 agent := input.subject.id if {
-	not input.subject.serviceAccountName
-	input.subject.id
+	object.get(input.subject, "serviceAccountName", "") == ""
+	input.subject.id != ""
 }
 
 default decision := {"allow": false, "reason": "not evaluated"}

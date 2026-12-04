@@ -141,10 +141,12 @@ spec:
                 properties:
                   id:
                     description: ID is a free-form identity, e.g. a SPIFFE ID.
+                    minLength: 1
                     type: string
                   serviceAccountName:
                     description: ServiceAccountName is the agent's ServiceAccount
                       in the contract's namespace.
+                    minLength: 1
                     type: string
                 type: object
                 x-kubernetes-validations:

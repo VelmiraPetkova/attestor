@@ -81,10 +81,12 @@ type AgentContractSpec struct {
 type Subject struct {
 	// ServiceAccountName is the agent's ServiceAccount in the contract's namespace.
 	// +optional
+	// +kubebuilder:validation:MinLength=1
 	ServiceAccountName string `json:"serviceAccountName,omitempty"`
 
 	// ID is a free-form identity, e.g. a SPIFFE ID.
 	// +optional
+	// +kubebuilder:validation:MinLength=1
 	ID string `json:"id,omitempty"`
 }
 

@@ -29,7 +29,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -81,6 +84,7 @@ var _ = Describe("AgentContract Controller", func() {
 
 	var (
 		fake       *fakeVerifier
+		recorder   *events.FakeRecorder
 		reconciler *AgentContractReconciler
 		contractNN types.NamespacedName
 		deployNN   types.NamespacedName
@@ -144,9 +148,11 @@ var _ = Describe("AgentContract Controller", func() {
 	BeforeEach(func() {
 		counter++
 		fake = newFakeVerifier()
+		recorder = events.NewFakeRecorder(20)
 		reconciler = &AgentContractReconciler{
 			Client:   k8sClient,
 			Scheme:   k8sClient.Scheme(),
+			Recorder: recorder,
 			Verifier: fake,
 			Now:      func() time.Time { return time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC) },
 		}
@@ -216,6 +222,41 @@ var _ = Describe("AgentContract Controller", func() {
 		Expect(validCondition().Status).To(Equal(metav1.ConditionTrue))
 	})
 
+	It("emits events only when ContractValid changes", func() {
+		drain := func() []string {
+			var out []string
+			for {
+				select {
+				case e := <-recorder.Events:
+					out = append(out, e)
+				default:
+					return out
+				}
+			}
+		}
+		fake.set("attestor/pii-access", false, "no PII for agent-07")
+		Expect(k8sClient.Create(ctx, newContract(contractNN.Name, deployNN.Name, "pii-access"))).To(Succeed())
+
+		reconcileOnce()
+		evts := drain()
+		Expect(evts).To(HaveLen(1))
+		Expect(evts[0]).To(ContainSubstring("Warning"))
+		Expect(evts[0]).To(ContainSubstring(attestorv1alpha1.ReasonPolicyDenied))
+		Expect(evts[0]).To(ContainSubstring("no PII for agent-07"))
+
+		By("staying silent while nothing changes")
+		reconcileOnce()
+		Expect(drain()).To(BeEmpty())
+
+		By("emitting a Normal event on recovery")
+		fake.set("attestor/pii-access", true, "")
+		reconcileOnce()
+		evts = drain()
+		Expect(evts).To(HaveLen(1))
+		Expect(evts[0]).To(ContainSubstring("Normal"))
+		Expect(evts[0]).To(ContainSubstring(attestorv1alpha1.ReasonAllGuaranteesVerified))
+	})
+
 	It("fails closed when a policy cannot be verified", func() {
 		fake.set("attestor/pii-access", false, "denied")
 		fake.fail("attestor/freshness")
@@ -276,6 +317,18 @@ var _ = Describe("AgentContract Controller", func() {
 		c := newContract(contractNN.Name, deployNN.Name, "pii-access")
 		c.Spec.Subject = attestorv1alpha1.Subject{}
 		err := k8sClient.Create(ctx, c)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected validation error, got %v", err)
+	})
+
+	It("rejects a subject with only empty identities", func() {
+		c := newContract(contractNN.Name, deployNN.Name, "pii-access")
+		c.Spec.Subject = attestorv1alpha1.Subject{}
+		u, err := runtime.DefaultUnstructuredConverter.ToUnstructured(c)
+		Expect(err).NotTo(HaveOccurred())
+		obj := &unstructured.Unstructured{Object: u}
+		obj.SetGroupVersionKind(attestorv1alpha1.GroupVersion.WithKind("AgentContract"))
+		Expect(unstructured.SetNestedField(obj.Object, "", "spec", "subject", "serviceAccountName")).To(Succeed())
+		err = k8sClient.Create(ctx, obj)
 		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected validation error, got %v", err)
 	})
 
