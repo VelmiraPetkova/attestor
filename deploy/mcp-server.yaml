@@ -1,0 +1,42 @@
+# The MCP server used to be created by the controller. Attestor now only references
+# an existing endpoint (spec.endpointRef), so the demo deploys it itself.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-server
+  namespace: default
+  labels:
+    app: mcp-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mcp-server
+  template:
+    metadata:
+      labels:
+        app: mcp-server
+    spec:
+      containers:
+        - name: mcp-server
+          image: mcp-server:latest
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8080
+          env:
+            - name: MAPPING_FILE
+              value: /config/mapping.yaml
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /config
+      volumes:
+        - name: data
+          hostPath:
+            path: /model/data
+            type: Directory
+        - name: config
+          hostPath:
+            path: /model
+            type: Directory

@@ -4,11 +4,21 @@ metadata:
   name: demo
   namespace: default
 spec:
-  subject: agent-07
+  subject:
+    serviceAccountName: agent-07
+  endpointRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: mcp-server
   capabilities:
     - semantic-query
-  data:
-    semanticModel: sales-v3
+  resources:
+    - type: semantic-model
+      name: sales-v3
   guarantees:
-    - policy: pii-access
-    - policy: data-freshness
+    - name: pii-access
+      policy: attestor/pii_access
+    - name: data-freshness
+      policy: attestor/data_freshness
+  verification:
+    interval: 2s   # fast loop for the live demo; the default is 10s
