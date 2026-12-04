@@ -197,7 +197,7 @@ func main() {
 	if err := (&controller.AgentContractReconciler{
 		Client:   mgr.GetClient(),
 		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor("agentcontract-controller"),
+		Recorder: mgr.GetEventRecorder("agentcontract-controller"),
 		Verifier: verifier.NewOPA(opaURL),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "agentcontract")

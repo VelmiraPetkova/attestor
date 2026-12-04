@@ -143,8 +143,8 @@ spec:
                     description: ID is a free-form identity, e.g. a SPIFFE ID.
                     type: string
                   serviceAccountName:
-                    description: ServiceAccountName is the agent's ServiceAccount in
-                      the contract's namespace.
+                    description: ServiceAccountName is the agent's ServiceAccount
+                      in the contract's namespace.
                     type: string
                 type: object
                 x-kubernetes-validations:
@@ -158,8 +158,8 @@ spec:
                     description: Interval between verifications. Defaults to 10s.
                     type: string
                   timeout:
-                    description: Timeout for a single policy evaluation. Defaults to
-                      500ms.
+                    description: Timeout for a single policy evaluation. Defaults
+                      to 500ms.
                     type: string
                 type: object
             required:
@@ -238,8 +238,8 @@ spec:
                     format: int32
                     type: integer
                   withdrawn:
-                    description: Withdrawn is true while the endpoint is scaled to 0
-                      by Attestor.
+                    description: Withdrawn is true while the endpoint is scaled to
+                      0 by Attestor.
                     type: boolean
                 type: object
               guarantees:

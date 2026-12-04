@@ -109,16 +109,17 @@ func TestOPAUnreachable(t *testing.T) {
 }
 
 func TestDataURL(t *testing.T) {
+	const want = "http://opa:8181/v1/data/attestor/pii_access"
 	o := NewOPA("http://opa:8181")
 	cases := map[string]string{
-		"attestor/pii_access":   "http://opa:8181/v1/data/attestor/pii_access",
-		"attestor.pii_access":   "http://opa:8181/v1/data/attestor/pii_access",
-		"/attestor/pii_access/": "http://opa:8181/v1/data/attestor/pii_access",
+		"attestor/pii_access":   want,
+		"attestor.pii_access":   want,
+		"/attestor/pii_access/": want,
 	}
-	for in, want := range cases {
+	for in, expected := range cases {
 		got, err := o.dataURL(in)
-		if err != nil || got != want {
-			t.Errorf("dataURL(%q) = %q, %v; want %q", in, got, err, want)
+		if err != nil || got != expected {
+			t.Errorf("dataURL(%q) = %q, %v; want %q", in, got, err, expected)
 		}
 	}
 	for _, bad := range []string{"", "/", "a//b"} {

@@ -30,7 +30,6 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -93,7 +92,7 @@ var _ = Describe("AgentContract Controller", func() {
 		return &appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 			Spec: appsv1.DeploymentSpec{
-				Replicas: ptr.To(replicas),
+				Replicas: new(replicas),
 				Selector: &metav1.LabelSelector{MatchLabels: labels},
 				Template: corev1.PodTemplateSpec{
 					ObjectMeta: metav1.ObjectMeta{Labels: labels},
@@ -165,7 +164,9 @@ var _ = Describe("AgentContract Controller", func() {
 
 	It("keeps the endpoint serving while every guarantee is verified", func() {
 		fake.set("attestor/pii-access", true, "ok")
-		Expect(k8sClient.Create(ctx, newContract(contractNN.Name, deployNN.Name, "pii-access"))).To(Succeed())
+		fake.set("attestor/freshness", true, "fresh")
+		Expect(k8sClient.Create(ctx,
+			newContract(contractNN.Name, deployNN.Name, "pii-access", "freshness"))).To(Succeed())
 
 		res := reconcileOnce()
 
@@ -177,8 +178,10 @@ var _ = Describe("AgentContract Controller", func() {
 		Expect(cond.Reason).To(Equal(attestorv1alpha1.ReasonAllGuaranteesVerified))
 		c := getContract()
 		Expect(c.Status.Endpoint.Withdrawn).To(BeFalse())
-		Expect(c.Status.Guarantees).To(HaveLen(1))
-		Expect(c.Status.Guarantees[0].Verified).To(BeTrue())
+		Expect(c.Status.Guarantees).To(HaveLen(2))
+		for _, g := range c.Status.Guarantees {
+			Expect(g.Verified).To(BeTrue(), "guarantee %s", g.Name)
+		}
 	})
 
 	It("withdraws on denial and restores the original replica count", func() {
@@ -190,7 +193,7 @@ var _ = Describe("AgentContract Controller", func() {
 		Expect(replicas()).To(Equal(int32(0)))
 		c := getContract()
 		Expect(c.Status.Endpoint.Withdrawn).To(BeTrue())
-		Expect(c.Status.Endpoint.OriginalReplicas).To(Equal(ptr.To(int32(3))))
+		Expect(c.Status.Endpoint.OriginalReplicas).To(Equal(new(int32(3))))
 		cond := validCondition()
 		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 		Expect(cond.Reason).To(Equal(attestorv1alpha1.ReasonPolicyDenied))
@@ -199,11 +202,11 @@ var _ = Describe("AgentContract Controller", func() {
 		By("re-enforcing zero when someone scales the endpoint up while invalid")
 		d := &appsv1.Deployment{}
 		Expect(k8sClient.Get(ctx, deployNN, d)).To(Succeed())
-		d.Spec.Replicas = ptr.To(int32(2))
+		d.Spec.Replicas = new(int32(2))
 		Expect(k8sClient.Update(ctx, d)).To(Succeed())
 		reconcileOnce()
 		Expect(replicas()).To(Equal(int32(0)))
-		Expect(getContract().Status.Endpoint.OriginalReplicas).To(Equal(ptr.To(int32(3))))
+		Expect(getContract().Status.Endpoint.OriginalReplicas).To(Equal(new(int32(3))))
 
 		By("restoring once the policy allows again")
 		fake.set("attestor/pii-access", true, "")

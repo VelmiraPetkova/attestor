@@ -31,7 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -57,7 +57,7 @@ var errInvalidEndpointRef = errors.New("invalid endpointRef")
 type AgentContractReconciler struct {
 	client.Client
 	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
+	Recorder events.EventRecorder
 	Verifier verifier.Verifier
 	// Now returns the current time; defaults to time.Now. Overridable in tests.
 	Now func() time.Time
@@ -67,7 +67,7 @@ type AgentContractReconciler struct {
 // +kubebuilder:rbac:groups=attestor.io,resources=agentcontracts/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=attestor.io,resources=agentcontracts/finalizers,verbs=update
 // +kubebuilder:rbac:groups="*",resources="*/scale",verbs=get;update;patch
-// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // Reconcile verifies all guarantees of a contract and withdraws or restores its endpoint.
 func (r *AgentContractReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -330,7 +330,7 @@ func (r *AgentContractReconciler) writeStatus(
 	if current.Status != metav1.ConditionTrue {
 		eventType = corev1.EventTypeWarning
 	}
-	r.Recorder.Event(contract, eventType, current.Reason, current.Message)
+	r.Recorder.Eventf(contract, nil, eventType, current.Reason, "VerifyContract", "%s", current.Message)
 	return nil
 }
 
