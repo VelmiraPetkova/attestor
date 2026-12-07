@@ -279,6 +279,28 @@ spec:
                   reflects.
                 format: int64
                 type: integer
+              subject:
+                description: Subject reports whether the endpoint actually runs as
+                  the contract's subject.
+                properties:
+                  lastChecked:
+                    description: LastChecked is when the identity was last checked.
+                    format: date-time
+                    type: string
+                  message:
+                    description: Message is a human-readable explanation.
+                    type: string
+                  reason:
+                    description: Reason is a CamelCase reason, e.g. SubjectMismatch.
+                    type: string
+                  verified:
+                    description: |-
+                      Verified is true when the endpoint runs as the subject, or when only
+                      subject.id is set and the check does not apply.
+                    type: boolean
+                required:
+                - verified
+                type: object
             type: object
         required:
         - spec

@@ -91,7 +91,7 @@ var _ = Describe("AgentContract Controller", func() {
 		counter    int
 	)
 
-	newDeployment := func(name string, replicas int32) *appsv1.Deployment {
+	newDeployment := func(name string, replicas int32, serviceAccount string) *appsv1.Deployment {
 		labels := map[string]string{"app": name}
 		return &appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
@@ -100,7 +100,10 @@ var _ = Describe("AgentContract Controller", func() {
 				Selector: &metav1.LabelSelector{MatchLabels: labels},
 				Template: corev1.PodTemplateSpec{
 					ObjectMeta: metav1.ObjectMeta{Labels: labels},
-					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "mcp", Image: "mcp:test"}}},
+					Spec: corev1.PodSpec{
+						ServiceAccountName: serviceAccount,
+						Containers:         []corev1.Container{{Name: "mcp", Image: "mcp:test"}},
+					},
 				},
 			},
 		}
@@ -158,8 +161,17 @@ var _ = Describe("AgentContract Controller", func() {
 		}
 		contractNN = types.NamespacedName{Name: fmt.Sprintf("contract-%d", counter), Namespace: namespace}
 		deployNN = types.NamespacedName{Name: fmt.Sprintf("mcp-%d", counter), Namespace: namespace}
-		Expect(k8sClient.Create(ctx, newDeployment(deployNN.Name, 3))).To(Succeed())
+		sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "agent-07", Namespace: namespace}}
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, sa))).To(Succeed())
+		Expect(k8sClient.Create(ctx, newDeployment(deployNN.Name, 3, "agent-07"))).To(Succeed())
 	})
+
+	// recreateDeployment replaces the endpoint with one running as another ServiceAccount.
+	recreateDeployment := func(serviceAccount string) {
+		d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: deployNN.Name, Namespace: namespace}}
+		Expect(k8sClient.Delete(ctx, d)).To(Succeed())
+		Expect(k8sClient.Create(ctx, newDeployment(deployNN.Name, 3, serviceAccount))).To(Succeed())
+	}
 
 	AfterEach(func() {
 		c := &attestorv1alpha1.AgentContract{ObjectMeta: metav1.ObjectMeta{Name: contractNN.Name, Namespace: namespace}}
@@ -311,6 +323,69 @@ var _ = Describe("AgentContract Controller", func() {
 		Expect(in.Resources).To(ConsistOf(verifier.Resource{Type: "semantic-model", Name: "sales-v3"}))
 		Expect(in.Guarantee).To(Equal("pii-access"))
 		Expect(string(in.Parameters)).To(Equal("{}"))
+	})
+
+	It("withdraws when the endpoint runs as another ServiceAccount", func() {
+		fake.set("attestor/pii-access", true, "")
+		recreateDeployment("someone-else")
+		Expect(k8sClient.Create(ctx, newContract(contractNN.Name, deployNN.Name, "pii-access"))).To(Succeed())
+
+		reconcileOnce()
+
+		Expect(replicas()).To(Equal(int32(0)))
+		cond := validCondition()
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(attestorv1alpha1.ReasonSubjectMismatch))
+		Expect(cond.Message).To(ContainSubstring(`"someone-else"`))
+		c := getContract()
+		Expect(c.Status.Subject.Verified).To(BeFalse())
+		Expect(c.Status.Guarantees).To(HaveLen(1))
+		Expect(c.Status.Guarantees[0].Verified).To(BeTrue(), "policies still run and report")
+
+		By("restoring once the endpoint runs as the subject again")
+		recreateDeployment("agent-07")
+		reconcileOnce()
+		Expect(replicas()).To(Equal(int32(3)))
+		Expect(validCondition().Status).To(Equal(metav1.ConditionTrue))
+		Expect(getContract().Status.Subject.Reason).To(Equal(attestorv1alpha1.ReasonSubjectVerified))
+	})
+
+	It("withdraws when the subject's ServiceAccount does not exist", func() {
+		fake.set("attestor/pii-access", true, "")
+		recreateDeployment("ghost")
+		c := newContract(contractNN.Name, deployNN.Name, "pii-access")
+		c.Spec.Subject.ServiceAccountName = "ghost"
+		Expect(k8sClient.Create(ctx, c)).To(Succeed())
+
+		reconcileOnce()
+
+		Expect(replicas()).To(Equal(int32(0)))
+		Expect(validCondition().Reason).To(Equal(attestorv1alpha1.ReasonSubjectNotFound))
+	})
+
+	It("treats the default ServiceAccount as a real identity", func() {
+		fake.set("attestor/pii-access", true, "")
+		recreateDeployment("")
+		Expect(k8sClient.Create(ctx, newContract(contractNN.Name, deployNN.Name, "pii-access"))).To(Succeed())
+
+		reconcileOnce()
+
+		cond := validCondition()
+		Expect(cond.Reason).To(Equal(attestorv1alpha1.ReasonSubjectMismatch))
+		Expect(cond.Message).To(ContainSubstring(`"default"`))
+	})
+
+	It("leaves identity to the policies when only subject.id is set", func() {
+		fake.set("attestor/pii-access", true, "")
+		c := newContract(contractNN.Name, deployNN.Name, "pii-access")
+		c.Spec.Subject = attestorv1alpha1.Subject{ID: "spiffe://example.org/agent-07"}
+		Expect(k8sClient.Create(ctx, c)).To(Succeed())
+
+		reconcileOnce()
+
+		Expect(replicas()).To(Equal(int32(3)))
+		Expect(validCondition().Status).To(Equal(metav1.ConditionTrue))
+		Expect(getContract().Status.Subject.Reason).To(Equal(attestorv1alpha1.ReasonSubjectNotChecked))
 	})
 
 	It("rejects a contract without a subject", func() {

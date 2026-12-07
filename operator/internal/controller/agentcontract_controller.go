@@ -67,6 +67,8 @@ type AgentContractReconciler struct {
 // +kubebuilder:rbac:groups=attestor.io,resources=agentcontracts/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=attestor.io,resources=agentcontracts/finalizers,verbs=update
 // +kubebuilder:rbac:groups="*",resources="*/scale",verbs=get;update;patch
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=deployments;statefulsets;replicasets,verbs=get
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // Reconcile verifies all guarantees of a contract and withdraws or restores its endpoint.
@@ -95,20 +97,23 @@ func (r *AgentContractReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: interval}, nil
 	}
 
-	results, valid := r.verifyGuarantees(ctx, &contract)
+	subject := r.verifySubject(ctx, &contract, target)
+	contract.Status.Subject = subject
+	results, guaranteesValid := r.verifyGuarantees(ctx, &contract)
 	contract.Status.Guarantees = results
+	valid := subject.Verified && guaranteesValid
 
 	if valid {
 		if err := r.restore(ctx, &contract, target, scale); err != nil {
 			return ctrl.Result{}, err
 		}
 		r.setValid(&contract, metav1.ConditionTrue, attestorv1alpha1.ReasonAllGuaranteesVerified,
-			fmt.Sprintf("%d/%d guarantees verified", len(results), len(results)))
+			fmt.Sprintf("%d/%d guarantees verified; %s", len(results), len(results), subject.Message))
 		if err := r.writeStatus(ctx, &contract, previous); err != nil {
 			return ctrl.Result{}, err
 		}
 	} else {
-		reason, msg := failureSummary(results)
+		reason, msg := failureSummary(subject, results)
 		r.setValid(&contract, metav1.ConditionFalse, reason, msg)
 		// Order matters: the original replica count is persisted before scaling down, so it
 		// is never lost. If the scale-down then fails, the error makes controller-runtime
@@ -209,6 +214,79 @@ func (r *AgentContractReconciler) updateReplicas(
 	return nil
 }
 
+// verifySubject checks that the endpoint actually runs as the contract's subject.
+// With a serviceAccountName, the ServiceAccount must exist and the endpoint's pod
+// template must use it. With only an id, there is nothing Kubernetes can check, so
+// the identity is left to the policies. Every failure is fail-closed.
+func (r *AgentContractReconciler) verifySubject(
+	ctx context.Context, contract *attestorv1alpha1.AgentContract, target *unstructured.Unstructured,
+) attestorv1alpha1.SubjectStatus {
+	res := attestorv1alpha1.SubjectStatus{LastChecked: metav1.NewTime(r.now())}
+	expected := contract.Spec.Subject.ServiceAccountName
+	if expected == "" {
+		res.Verified = true
+		res.Reason = attestorv1alpha1.ReasonSubjectNotChecked
+		res.Message = "only subject.id is set; identity is left to the policies"
+		return res
+	}
+
+	var sa corev1.ServiceAccount
+	if err := r.Get(ctx, client.ObjectKey{Namespace: contract.Namespace, Name: expected}, &sa); err != nil {
+		if apierrors.IsNotFound(err) {
+			res.Reason = attestorv1alpha1.ReasonSubjectNotFound
+			res.Message = fmt.Sprintf("ServiceAccount %q not found", expected)
+		} else {
+			res.Reason = attestorv1alpha1.ReasonSubjectUnverifiable
+			res.Message = fmt.Sprintf("reading ServiceAccount %q: %v", expected, err)
+		}
+		return res
+	}
+
+	endpoint := &unstructured.Unstructured{}
+	endpoint.SetGroupVersionKind(target.GroupVersionKind())
+	if err := r.Get(ctx, client.ObjectKey{Namespace: contract.Namespace, Name: target.GetName()}, endpoint); err != nil {
+		res.Reason = attestorv1alpha1.ReasonSubjectUnverifiable
+		res.Message = fmt.Sprintf("reading endpoint %s %q: %v", target.GetKind(), target.GetName(), err)
+		return res
+	}
+
+	actual, ok := templateServiceAccount(endpoint)
+	if !ok {
+		res.Reason = attestorv1alpha1.ReasonSubjectUnverifiable
+		res.Message = fmt.Sprintf("endpoint %s %q has no pod template at spec.template.spec",
+			target.GetKind(), target.GetName())
+		return res
+	}
+	if actual != expected {
+		res.Reason = attestorv1alpha1.ReasonSubjectMismatch
+		res.Message = fmt.Sprintf("endpoint runs as ServiceAccount %q, contract subject is %q", actual, expected)
+		return res
+	}
+
+	res.Verified = true
+	res.Reason = attestorv1alpha1.ReasonSubjectVerified
+	res.Message = fmt.Sprintf("endpoint runs as ServiceAccount %q", actual)
+	return res
+}
+
+// templateServiceAccount returns the ServiceAccount used by the pod template at
+// spec.template.spec, the layout shared by Deployments, StatefulSets and ReplicaSets.
+// An empty value means the namespace's "default" ServiceAccount.
+func templateServiceAccount(obj *unstructured.Unstructured) (string, bool) {
+	podSpec, found, err := unstructured.NestedMap(obj.Object, "spec", "template", "spec")
+	if err != nil || !found {
+		return "", false
+	}
+	if sa, _, _ := unstructured.NestedString(podSpec, "serviceAccountName"); sa != "" {
+		return sa, true
+	}
+	// serviceAccount is the deprecated alias of serviceAccountName.
+	if sa, _, _ := unstructured.NestedString(podSpec, "serviceAccount"); sa != "" {
+		return sa, true
+	}
+	return "default", true
+}
+
 // verifyGuarantees evaluates every guarantee. A missing verifier makes every guarantee
 // unverifiable (fail-closed).
 func (r *AgentContractReconciler) verifyGuarantees(
@@ -280,9 +358,15 @@ func buildInput(contract *attestorv1alpha1.AgentContract, g attestorv1alpha1.Gua
 	}
 }
 
-// failureSummary picks the condition reason: Unverifiable wins over Denied, because it
-// means Attestor could not even check.
-func failureSummary(results []attestorv1alpha1.GuaranteeStatus) (string, string) {
+// failureSummary picks the condition reason. A wrong identity wins, because the
+// policies were then evaluated for the wrong agent; next Unverifiable wins over Denied,
+// because it means Attestor could not even check.
+func failureSummary(
+	subject attestorv1alpha1.SubjectStatus, results []attestorv1alpha1.GuaranteeStatus,
+) (string, string) {
+	if !subject.Verified {
+		return subject.Reason, subject.Message
+	}
 	if len(results) == 0 {
 		return attestorv1alpha1.ReasonPolicyUnverifiable, "contract has no guarantees"
 	}

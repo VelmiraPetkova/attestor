@@ -57,7 +57,11 @@ status:
   conditions:
     - type: ContractValid        # True only if every guarantee is verified
       status: "False"
-      reason: PolicyDenied       # AllGuaranteesVerified | PolicyDenied | PolicyUnverifiable | EndpointNotFound
+      reason: PolicyDenied       # AllGuaranteesVerified | PolicyDenied | PolicyUnverifiable | EndpointNotFound | Subject*
+  subject:
+    verified: true
+    reason: SubjectVerified    # SubjectNotFound | SubjectMismatch | SubjectUnverifiable | SubjectNotChecked
+    message: endpoint runs as ServiceAccount "agent-07"
   endpoint:
     withdrawn: true
     originalReplicas: 3
@@ -90,6 +94,26 @@ status:
    A `PolicyProvider` CRD can be introduced once more than one engine exists.
 8. **Breaking change within v1alpha1.** The project is a prototype without external
    users; no conversion webhook.
+
+## Subject identity check
+
+A contract is only meaningful if the endpoint really runs as the agent it names.
+Before evaluating policies, Attestor checks the subject:
+
+| Subject | Check | Failure reason |
+|---|---|---|
+| `serviceAccountName` set | the ServiceAccount exists in the contract's namespace | `SubjectNotFound` |
+| | the endpoint's pod template (`spec.template.spec`) runs as that ServiceAccount — an unset value counts as `default` | `SubjectMismatch` |
+| | the endpoint can be read and has a pod template | `SubjectUnverifiable` |
+| only `id` set | none: Kubernetes cannot verify a free-form ID, so it is left to the policies | — (`SubjectNotChecked`) |
+
+Any failure withdraws the endpoint. The policies are still evaluated and reported in
+`status.guarantees`, but the condition reason is the identity failure, because the
+policies were evaluated for an agent that is not the one actually running.
+
+The result is in `status.subject`. Reading the endpoint needs `get` on its kind; the
+operator ships with RBAC for Deployments, StatefulSets and ReplicaSets. Other scalable
+kinds report `SubjectUnverifiable` until RBAC for them is added.
 
 ## Policy contract (Attestor ⇄ OPA)
 
