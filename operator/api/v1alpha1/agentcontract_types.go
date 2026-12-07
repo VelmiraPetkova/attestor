@@ -36,13 +36,12 @@ const (
 
 	// ReasonSubjectVerified means the endpoint runs as the subject's ServiceAccount.
 	ReasonSubjectVerified = "SubjectVerified"
-	// ReasonSubjectNotChecked means only subject.id is set; identity is left to policies.
-	ReasonSubjectNotChecked = "SubjectNotChecked"
 	// ReasonSubjectNotFound means the subject's ServiceAccount does not exist.
 	ReasonSubjectNotFound = "SubjectNotFound"
 	// ReasonSubjectMismatch means the endpoint runs as a different ServiceAccount.
 	ReasonSubjectMismatch = "SubjectMismatch"
-	// ReasonSubjectUnverifiable means the endpoint's identity could not be read.
+	// ReasonSubjectUnverifiable means the endpoint's identity could not be read, or
+	// subject.id is not a Kubernetes SPIFFE ID.
 	ReasonSubjectUnverifiable = "SubjectUnverifiable"
 )
 
@@ -95,7 +94,10 @@ type Subject struct {
 	// +kubebuilder:validation:MinLength=1
 	ServiceAccountName string `json:"serviceAccountName,omitempty"`
 
-	// ID is a free-form identity, e.g. a SPIFFE ID.
+	// ID is a SPIFFE ID in the Kubernetes format
+	// spiffe://<trust-domain>/ns/<namespace>/sa/<serviceaccount>.
+	// Attestor verifies the namespace and ServiceAccount it encodes; IDs in any
+	// other format cannot be verified and withdraw the endpoint.
 	// +optional
 	// +kubebuilder:validation:MinLength=1
 	ID string `json:"id,omitempty"`
@@ -185,8 +187,7 @@ type AgentContractStatus struct {
 
 // SubjectStatus is the latest result of the identity check.
 type SubjectStatus struct {
-	// Verified is true when the endpoint runs as the subject, or when only
-	// subject.id is set and the check does not apply.
+	// Verified is true when the endpoint runs as the subject.
 	Verified bool `json:"verified"`
 
 	// Reason is a CamelCase reason, e.g. SubjectMismatch.

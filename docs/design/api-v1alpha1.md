@@ -34,7 +34,7 @@ metadata:
 spec:
   subject:                       # at least one of the two is required
     serviceAccountName: agent-07 # Kubernetes identity in the contract's namespace
-    id: spiffe://example.org/ns/team-a/sa/agent-07   # free-form identity (e.g. SPIFFE ID)
+    id: spiffe://example.org/ns/team-a/sa/agent-07   # Kubernetes SPIFFE ID (ns/<namespace>/sa/<name>)
   endpointRef:                   # the capability that is withdrawn on violation
     apiVersion: apps/v1          # any resource with a /scale subresource
     kind: Deployment
@@ -60,7 +60,7 @@ status:
       reason: PolicyDenied       # AllGuaranteesVerified | PolicyDenied | PolicyUnverifiable | EndpointNotFound | Subject*
   subject:
     verified: true
-    reason: SubjectVerified    # SubjectNotFound | SubjectMismatch | SubjectUnverifiable | SubjectNotChecked
+    reason: SubjectVerified    # SubjectNotFound | SubjectMismatch | SubjectUnverifiable
     message: endpoint runs as ServiceAccount "agent-07"
   endpoint:
     withdrawn: true
@@ -98,14 +98,34 @@ status:
 ## Subject identity check
 
 A contract is only meaningful if the endpoint really runs as the agent it names.
-Before evaluating policies, Attestor checks the subject:
+Before trusting the policy results, Attestor resolves the subject to **one
+ServiceAccount** and checks that the endpoint runs as it.
 
-| Subject | Check | Failure reason |
+**Resolving the subject**
+
+| Subject | Resolves to | Failure reason |
 |---|---|---|
-| `serviceAccountName` set | the ServiceAccount exists in the contract's namespace | `SubjectNotFound` |
-| | the endpoint's pod template (`spec.template.spec`) runs as that ServiceAccount — an unset value counts as `default` | `SubjectMismatch` |
-| | the endpoint can be read and has a pod template | `SubjectUnverifiable` |
-| only `id` set | none: Kubernetes cannot verify a free-form ID, so it is left to the policies | — (`SubjectNotChecked`) |
+| `serviceAccountName` only | that ServiceAccount | — |
+| `id` only | the ServiceAccount encoded in the SPIFFE ID | `SubjectUnverifiable` if the ID is not in the Kubernetes format; `SubjectMismatch` if its namespace is not the contract's |
+| both | the same ServiceAccount, if they agree | `SubjectMismatch` if they name different ServiceAccounts |
+
+The Kubernetes SPIFFE format is `spiffe://<trust-domain>/ns/<namespace>/sa/<serviceaccount>`,
+used by SPIRE's default template and by Istio. IDs in any other format cannot be
+verified by Attestor, so they withdraw the endpoint: a subject that was not checked
+never counts as verified. The policies only see the ID written in the contract, so
+they cannot verify it either.
+
+**Checking the endpoint**
+
+| Check | Failure reason |
+|---|---|
+| the ServiceAccount exists in the contract's namespace | `SubjectNotFound` |
+| the endpoint's pod template (`spec.template.spec`) runs as it; an unset value counts as `default` | `SubjectMismatch` |
+| the endpoint can be read and has a pod template | `SubjectUnverifiable` |
+
+**Not covered yet:** checking the trust domain, and SPIFFE IDs in custom formats
+(SPIRE `ClusterSPIFFEID` templates other than the default). Reading SPIRE's
+registration entries would cover both.
 
 Any failure withdraws the endpoint. The policies are still evaluated and reported in
 `status.guarantees`, but the condition reason is the identity failure, because the

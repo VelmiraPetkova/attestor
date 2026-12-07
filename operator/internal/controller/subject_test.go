@@ -53,3 +53,27 @@ func TestTemplateServiceAccount(t *testing.T) {
 		})
 	}
 }
+
+func TestParseSPIFFEID(t *testing.T) {
+	cases := []struct {
+		id     string
+		ns, sa string
+		ok     bool
+	}{
+		{"spiffe://example.org/ns/team-a/sa/agent-07", "team-a", testAgent, true},
+		{"spiffe://cluster.local/ns/team-b/sa/reader", "team-b", "reader", true},
+		{"spiffe://example.org/agent-07", "", "", false},
+		{"spiffe://example.org/ns/team-a/sa/agent-07/extra", "", "", false},
+		{"spiffe://example.org/ns//sa/agent-07", "", "", false},
+		{"spiffe:///ns/team-a/sa/agent-07", "", "", false},
+		{"spiffe://example.org/sa/agent-07/ns/team-a", "", "", false},
+		{"https://example.org/ns/team-a/sa/agent-07", "", "", false},
+		{"", "", "", false},
+	}
+	for _, tc := range cases {
+		ns, sa, ok := parseSPIFFEID(tc.id)
+		if ns != tc.ns || sa != tc.sa || ok != tc.ok {
+			t.Errorf("parseSPIFFEID(%q) = %q, %q, %v; want %q, %q, %v", tc.id, ns, sa, ok, tc.ns, tc.sa, tc.ok)
+		}
+	}
+}

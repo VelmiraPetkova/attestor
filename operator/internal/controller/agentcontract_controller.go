@@ -215,18 +215,16 @@ func (r *AgentContractReconciler) updateReplicas(
 }
 
 // verifySubject checks that the endpoint actually runs as the contract's subject.
-// With a serviceAccountName, the ServiceAccount must exist and the endpoint's pod
-// template must use it. With only an id, there is nothing Kubernetes can check, so
-// the identity is left to the policies. Every failure is fail-closed.
+// The subject resolves to one ServiceAccount: serviceAccountName, the ServiceAccount
+// encoded in a Kubernetes SPIFFE ID, or both if they agree. That ServiceAccount must
+// exist and the endpoint's pod template must use it. Every failure is fail-closed.
 func (r *AgentContractReconciler) verifySubject(
 	ctx context.Context, contract *attestorv1alpha1.AgentContract, target *unstructured.Unstructured,
 ) attestorv1alpha1.SubjectStatus {
 	res := attestorv1alpha1.SubjectStatus{LastChecked: metav1.NewTime(r.now())}
-	expected := contract.Spec.Subject.ServiceAccountName
-	if expected == "" {
-		res.Verified = true
-		res.Reason = attestorv1alpha1.ReasonSubjectNotChecked
-		res.Message = "only subject.id is set; identity is left to the policies"
+	expected, reason, msg := resolveServiceAccount(contract.Spec.Subject, contract.Namespace)
+	if reason != "" {
+		res.Reason, res.Message = reason, msg
 		return res
 	}
 
@@ -267,6 +265,52 @@ func (r *AgentContractReconciler) verifySubject(
 	res.Reason = attestorv1alpha1.ReasonSubjectVerified
 	res.Message = fmt.Sprintf("endpoint runs as ServiceAccount %q", actual)
 	return res
+}
+
+// resolveServiceAccount returns the ServiceAccount a subject stands for. On failure it
+// returns an empty name with a reason and message.
+func resolveServiceAccount(subject attestorv1alpha1.Subject, namespace string) (string, string, string) {
+	if subject.ID == "" {
+		if subject.ServiceAccountName == "" {
+			return "", attestorv1alpha1.ReasonSubjectUnverifiable, "subject has no identity"
+		}
+		return subject.ServiceAccountName, "", ""
+	}
+
+	ns, sa, ok := parseSPIFFEID(subject.ID)
+	if !ok {
+		return "", attestorv1alpha1.ReasonSubjectUnverifiable, fmt.Sprintf(
+			"subject.id %q is not a Kubernetes SPIFFE ID (spiffe://<trust-domain>/ns/<namespace>/sa/<name>)",
+			subject.ID)
+	}
+	if ns != namespace {
+		return "", attestorv1alpha1.ReasonSubjectMismatch, fmt.Sprintf(
+			"subject.id is in namespace %q, contract is in %q", ns, namespace)
+	}
+	if subject.ServiceAccountName != "" && subject.ServiceAccountName != sa {
+		return "", attestorv1alpha1.ReasonSubjectMismatch, fmt.Sprintf(
+			"subject.id names ServiceAccount %q, subject.serviceAccountName is %q", sa, subject.ServiceAccountName)
+	}
+	return sa, "", ""
+}
+
+// parseSPIFFEID extracts namespace and ServiceAccount from a SPIFFE ID in the
+// Kubernetes format spiffe://<trust-domain>/ns/<namespace>/sa/<serviceaccount>,
+// used by SPIRE's default template and by Istio. The trust domain is not checked.
+func parseSPIFFEID(id string) (string, string, bool) {
+	rest, ok := strings.CutPrefix(id, "spiffe://")
+	if !ok {
+		return "", "", false
+	}
+	trustDomain, path, ok := strings.Cut(rest, "/")
+	if !ok || trustDomain == "" {
+		return "", "", false
+	}
+	parts := strings.Split(path, "/")
+	if len(parts) != 4 || parts[0] != "ns" || parts[2] != "sa" || parts[1] == "" || parts[3] == "" {
+		return "", "", false
+	}
+	return parts[1], parts[3], true
 }
 
 // templateServiceAccount returns the ServiceAccount used by the pod template at

@@ -43,6 +43,9 @@ import (
 // testAgent is the ServiceAccount the test endpoints run as.
 const testAgent = "agent-07"
 
+// testSPIFFEID is the Kubernetes SPIFFE ID of testAgent in the default namespace.
+const testSPIFFEID = "spiffe://example.org/ns/default/sa/" + testAgent
+
 // fakeVerifier returns a configurable decision per policy and records the inputs it saw.
 type fakeVerifier struct {
 	mu        sync.Mutex
@@ -312,7 +315,7 @@ var _ = Describe("AgentContract Controller", func() {
 		fake.set("attestor/pii-access", true, "")
 		c := newContract(contractNN.Name, deployNN.Name, "pii-access")
 		c.Spec.Verification.Interval = &metav1.Duration{Duration: 30 * time.Second}
-		c.Spec.Subject.ID = "spiffe://example.org/agent-07"
+		c.Spec.Subject.ID = testSPIFFEID
 		Expect(k8sClient.Create(ctx, c)).To(Succeed())
 
 		res := reconcileOnce()
@@ -321,7 +324,7 @@ var _ = Describe("AgentContract Controller", func() {
 		Expect(fake.inputs).NotTo(BeEmpty())
 		in := fake.inputs[len(fake.inputs)-1]
 		Expect(in.Subject.ServiceAccountName).To(Equal(testAgent))
-		Expect(in.Subject.ID).To(Equal("spiffe://example.org/agent-07"))
+		Expect(in.Subject.ID).To(Equal(testSPIFFEID))
 		Expect(in.Endpoint.Name).To(Equal(deployNN.Name))
 		Expect(in.Resources).To(ConsistOf(verifier.Resource{Type: "semantic-model", Name: "sales-v3"}))
 		Expect(in.Guarantee).To(Equal("pii-access"))
@@ -378,18 +381,51 @@ var _ = Describe("AgentContract Controller", func() {
 		Expect(cond.Message).To(ContainSubstring(`"default"`))
 	})
 
-	It("leaves identity to the policies when only subject.id is set", func() {
+	It("verifies the ServiceAccount encoded in a SPIFFE ID", func() {
 		fake.set("attestor/pii-access", true, "")
 		c := newContract(contractNN.Name, deployNN.Name, "pii-access")
-		c.Spec.Subject = attestorv1alpha1.Subject{ID: "spiffe://example.org/agent-07"}
+		c.Spec.Subject = attestorv1alpha1.Subject{ID: testSPIFFEID}
 		Expect(k8sClient.Create(ctx, c)).To(Succeed())
 
 		reconcileOnce()
 
 		Expect(replicas()).To(Equal(int32(3)))
 		Expect(validCondition().Status).To(Equal(metav1.ConditionTrue))
-		Expect(getContract().Status.Subject.Reason).To(Equal(attestorv1alpha1.ReasonSubjectNotChecked))
+		Expect(getContract().Status.Subject.Reason).To(Equal(attestorv1alpha1.ReasonSubjectVerified))
+
+		By("withdrawing when the endpoint runs as another ServiceAccount")
+		recreateDeployment("someone-else")
+		reconcileOnce()
+		Expect(replicas()).To(Equal(int32(0)))
+		Expect(validCondition().Reason).To(Equal(attestorv1alpha1.ReasonSubjectMismatch))
 	})
+
+	DescribeTable("withdraws when the subject cannot be trusted",
+		func(subject attestorv1alpha1.Subject, reason string) {
+			fake.set("attestor/pii-access", true, "")
+			c := newContract(contractNN.Name, deployNN.Name, "pii-access")
+			c.Spec.Subject = subject
+			Expect(k8sClient.Create(ctx, c)).To(Succeed())
+
+			reconcileOnce()
+
+			Expect(replicas()).To(Equal(int32(0)))
+			Expect(validCondition().Reason).To(Equal(reason))
+			Expect(getContract().Status.Subject.Verified).To(BeFalse())
+		},
+		Entry("non-Kubernetes SPIFFE ID",
+			attestorv1alpha1.Subject{ID: "spiffe://example.org/agent-07"},
+			attestorv1alpha1.ReasonSubjectUnverifiable),
+		Entry("not a SPIFFE ID",
+			attestorv1alpha1.Subject{ID: "agent-07@example.org"},
+			attestorv1alpha1.ReasonSubjectUnverifiable),
+		Entry("SPIFFE ID from another namespace",
+			attestorv1alpha1.Subject{ID: "spiffe://example.org/ns/other/sa/" + testAgent},
+			attestorv1alpha1.ReasonSubjectMismatch),
+		Entry("SPIFFE ID and serviceAccountName disagree",
+			attestorv1alpha1.Subject{ServiceAccountName: testAgent, ID: "spiffe://example.org/ns/default/sa/other"},
+			attestorv1alpha1.ReasonSubjectMismatch),
+	)
 
 	It("rejects a contract without a subject", func() {
 		c := newContract(contractNN.Name, deployNN.Name, "pii-access")

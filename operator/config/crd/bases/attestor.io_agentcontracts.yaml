@@ -140,7 +140,11 @@ spec:
                 description: Subject identifies the agent bound by this contract.
                 properties:
                   id:
-                    description: ID is a free-form identity, e.g. a SPIFFE ID.
+                    description: |-
+                      ID is a SPIFFE ID in the Kubernetes format
+                      spiffe://<trust-domain>/ns/<namespace>/sa/<serviceaccount>.
+                      Attestor verifies the namespace and ServiceAccount it encodes; IDs in any
+                      other format cannot be verified and withdraw the endpoint.
                     minLength: 1
                     type: string
                   serviceAccountName:
@@ -294,9 +298,7 @@ spec:
                     description: Reason is a CamelCase reason, e.g. SubjectMismatch.
                     type: string
                   verified:
-                    description: |-
-                      Verified is true when the endpoint runs as the subject, or when only
-                      subject.id is set and the check does not apply.
+                    description: Verified is true when the endpoint runs as the subject.
                     type: boolean
                 required:
                 - verified
