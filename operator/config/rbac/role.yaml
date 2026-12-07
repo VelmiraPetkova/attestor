@@ -5,23 +5,13 @@ metadata:
   name: manager-role
 rules:
 - apiGroups:
-  - ""
+  - '*'
   resources:
-  - events
+  - '*/scale'
   verbs:
-  - create
-  - patch
-- apiGroups:
-  - apps
-  resources:
-  - deployments
-  verbs:
-  - create
   - get
-  - list
   - patch
   - update
-  - watch
 - apiGroups:
   - attestor.io
   resources:
@@ -48,3 +38,10 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch

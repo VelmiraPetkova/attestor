@@ -15,6 +15,12 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
+    - jsonPath: .spec.subject.serviceAccountName
+      name: Subject
+      type: string
+    - jsonPath: .spec.endpointRef.name
+      name: Endpoint
+      type: string
     - jsonPath: .status.conditions[?(@.type=='ContractValid')].status
       name: Valid
       type: string
@@ -47,36 +53,124 @@ spec:
           metadata:
             type: object
           spec:
+            description: |-
+              AgentContractSpec describes what an agent may do and which guarantees must hold
+              for its capability endpoint to stay available.
             properties:
               capabilities:
+                description: Capabilities the agent is granted, e.g. "semantic-query".
                 items:
                   type: string
                 type: array
-              data:
+                x-kubernetes-list-type: set
+              endpointRef:
+                description: |-
+                  EndpointRef points to the workload that serves the agent's capability.
+                  It must expose the /scale subresource. It is withdrawn (scaled to 0) when any
+                  guarantee is denied or cannot be verified.
                 properties:
-                  semanticModel:
+                  apiVersion:
+                    description: APIVersion of the referenced resource, e.g. "apps/v1".
+                    minLength: 1
+                    type: string
+                  kind:
+                    description: Kind of the referenced resource, e.g. "Deployment".
+                    minLength: 1
+                    type: string
+                  name:
+                    description: Name of the referenced resource.
+                    minLength: 1
                     type: string
                 required:
-                - semanticModel
+                - apiVersion
+                - kind
+                - name
                 type: object
               guarantees:
+                description: Guarantees that must all be verified for the contract
+                  to be valid.
                 items:
+                  description: Guarantee is a named policy that must allow the contract.
                   properties:
+                    name:
+                      description: Name identifies the guarantee within the contract,
+                        e.g. "pii-access".
+                      minLength: 1
+                      type: string
                     policy:
+                      description: |-
+                        Policy is the policy path evaluated for this guarantee.
+                        For OPA this is the package path, e.g. "attestor/pii_access".
+                      minLength: 1
                       type: string
                   required:
+                  - name
                   - policy
+                  type: object
+                minItems: 1
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              parameters:
+                description: Parameters is free-form data passed unchanged to every
+                  policy evaluation.
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+              resources:
+                description: Resources the agent may access.
+                items:
+                  description: ResourceRef names a resource the agent may access.
+                  properties:
+                    name:
+                      description: Name of the resource.
+                      minLength: 1
+                      type: string
+                    type:
+                      description: Type of the resource, e.g. "semantic-model", "database",
+                        "bucket".
+                      minLength: 1
+                      type: string
+                  required:
+                  - name
+                  - type
                   type: object
                 type: array
               subject:
-                type: string
+                description: Subject identifies the agent bound by this contract.
+                properties:
+                  id:
+                    description: ID is a free-form identity, e.g. a SPIFFE ID.
+                    minLength: 1
+                    type: string
+                  serviceAccountName:
+                    description: ServiceAccountName is the agent's ServiceAccount
+                      in the contract's namespace.
+                    minLength: 1
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: one of serviceAccountName or id is required
+                  rule: has(self.serviceAccountName) || has(self.id)
+              verification:
+                description: Verification tunes how often and how long policies are
+                  evaluated.
+                properties:
+                  interval:
+                    description: Interval between verifications. Defaults to 10s.
+                    type: string
+                  timeout:
+                    description: Timeout for a single policy evaluation. Defaults
+                      to 500ms.
+                    type: string
+                type: object
             required:
-            - capabilities
-            - data
+            - endpointRef
             - guarantees
             - subject
             type: object
           status:
+            description: AgentContractStatus is the observed state of an AgentContract.
             properties:
               conditions:
                 items:
@@ -137,6 +231,54 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              endpoint:
+                description: Endpoint reports the state of the referenced endpoint.
+                properties:
+                  originalReplicas:
+                    description: OriginalReplicas is the replica count restored when
+                      the contract becomes valid again.
+                    format: int32
+                    type: integer
+                  withdrawn:
+                    description: Withdrawn is true while the endpoint is scaled to
+                      0 by Attestor.
+                    type: boolean
+                type: object
+              guarantees:
+                description: Guarantees holds the latest result per guarantee.
+                items:
+                  description: GuaranteeStatus is the latest verification result of
+                    one guarantee.
+                  properties:
+                    lastChecked:
+                      description: LastChecked is when the guarantee was last evaluated.
+                      format: date-time
+                      type: string
+                    message:
+                      description: Message is a human-readable explanation.
+                      type: string
+                    name:
+                      description: Name of the guarantee.
+                      type: string
+                    reason:
+                      description: Reason is a CamelCase reason, e.g. PolicyDenied.
+                      type: string
+                    verified:
+                      description: Verified is true when the policy allowed the contract.
+                      type: boolean
+                  required:
+                  - name
+                  - verified
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              observedGeneration:
+                description: ObservedGeneration is the spec generation the status
+                  reflects.
+                format: int64
+                type: integer
             type: object
         required:
         - spec

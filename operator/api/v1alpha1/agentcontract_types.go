@@ -17,36 +17,194 @@ limitations under the License.
 package v1alpha1
 
 import (
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
+// ConditionContractValid is True only while every guarantee of the contract is verified
+// and the endpoint is serving.
 const ConditionContractValid = "ContractValid"
 
+// Reasons used on the ContractValid condition and on guarantee results.
+const (
+	ReasonAllGuaranteesVerified = "AllGuaranteesVerified"
+	ReasonPolicyDenied          = "PolicyDenied"
+	ReasonPolicyUnverifiable    = "PolicyUnverifiable"
+	ReasonEndpointNotFound      = "EndpointNotFound"
+	ReasonPolicyVerified        = "PolicyVerified"
+)
+
+// AgentContractSpec describes what an agent may do and which guarantees must hold
+// for its capability endpoint to stay available.
 type AgentContractSpec struct {
-	Subject      string      `json:"subject"`
-	Capabilities []string    `json:"capabilities"`
-	Data         DataRef     `json:"data"`
-	Guarantees   []Guarantee `json:"guarantees"`
+	// Subject identifies the agent bound by this contract.
+	// +required
+	Subject Subject `json:"subject"`
+
+	// EndpointRef points to the workload that serves the agent's capability.
+	// It must expose the /scale subresource. It is withdrawn (scaled to 0) when any
+	// guarantee is denied or cannot be verified.
+	// +required
+	EndpointRef EndpointRef `json:"endpointRef"`
+
+	// Capabilities the agent is granted, e.g. "semantic-query".
+	// +optional
+	// +listType=set
+	Capabilities []string `json:"capabilities,omitempty"`
+
+	// Resources the agent may access.
+	// +optional
+	Resources []ResourceRef `json:"resources,omitempty"`
+
+	// Parameters is free-form data passed unchanged to every policy evaluation.
+	// +optional
+	// +kubebuilder:pruning:PreserveUnknownFields
+	// +kubebuilder:validation:Schemaless
+	// +kubebuilder:validation:Type=object
+	Parameters *apiextensionsv1.JSON `json:"parameters,omitempty"`
+
+	// Guarantees that must all be verified for the contract to be valid.
+	// +required
+	// +kubebuilder:validation:MinItems=1
+	// +listType=map
+	// +listMapKey=name
+	Guarantees []Guarantee `json:"guarantees"`
+
+	// Verification tunes how often and how long policies are evaluated.
+	// +optional
+	Verification Verification `json:"verification,omitzero"`
 }
 
-type DataRef struct {
-	SemanticModel string `json:"semanticModel"`
+// Subject identifies an agent. At least one field must be set.
+// +kubebuilder:validation:XValidation:rule="has(self.serviceAccountName) || has(self.id)",message="one of serviceAccountName or id is required"
+type Subject struct {
+	// ServiceAccountName is the agent's ServiceAccount in the contract's namespace.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+
+	// ID is a free-form identity, e.g. a SPIFFE ID.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	ID string `json:"id,omitempty"`
 }
 
+// EndpointRef references a scalable resource in the contract's namespace.
+type EndpointRef struct {
+	// APIVersion of the referenced resource, e.g. "apps/v1".
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	APIVersion string `json:"apiVersion"`
+
+	// Kind of the referenced resource, e.g. "Deployment".
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	Kind string `json:"kind"`
+
+	// Name of the referenced resource.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+}
+
+// ResourceRef names a resource the agent may access.
+type ResourceRef struct {
+	// Type of the resource, e.g. "semantic-model", "database", "bucket".
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	Type string `json:"type"`
+
+	// Name of the resource.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+}
+
+// Guarantee is a named policy that must allow the contract.
 type Guarantee struct {
+	// Name identifies the guarantee within the contract, e.g. "pii-access".
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// Policy is the policy path evaluated for this guarantee.
+	// For OPA this is the package path, e.g. "attestor/pii_access".
+	// +required
+	// +kubebuilder:validation:MinLength=1
 	Policy string `json:"policy"`
 }
 
+// Verification configures policy evaluation.
+type Verification struct {
+	// Interval between verifications. Defaults to 10s.
+	// +optional
+	Interval *metav1.Duration `json:"interval,omitempty"`
+
+	// Timeout for a single policy evaluation. Defaults to 500ms.
+	// +optional
+	Timeout *metav1.Duration `json:"timeout,omitempty"`
+}
+
+// AgentContractStatus is the observed state of an AgentContract.
 type AgentContractStatus struct {
+	// ObservedGeneration is the spec generation the status reflects.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
 	// +listType=map
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// Endpoint reports the state of the referenced endpoint.
+	// +optional
+	Endpoint EndpointStatus `json:"endpoint,omitzero"`
+
+	// Guarantees holds the latest result per guarantee.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	Guarantees []GuaranteeStatus `json:"guarantees,omitempty"`
+}
+
+// EndpointStatus reports whether the endpoint is withdrawn.
+type EndpointStatus struct {
+	// Withdrawn is true while the endpoint is scaled to 0 by Attestor.
+	// +optional
+	Withdrawn bool `json:"withdrawn,omitempty"`
+
+	// OriginalReplicas is the replica count restored when the contract becomes valid again.
+	// +optional
+	OriginalReplicas *int32 `json:"originalReplicas,omitempty"`
+}
+
+// GuaranteeStatus is the latest verification result of one guarantee.
+type GuaranteeStatus struct {
+	// Name of the guarantee.
+	// +required
+	Name string `json:"name"`
+
+	// Verified is true when the policy allowed the contract.
+	Verified bool `json:"verified"`
+
+	// Reason is a CamelCase reason, e.g. PolicyDenied.
+	// +optional
+	Reason string `json:"reason,omitempty"`
+
+	// Message is a human-readable explanation.
+	// +optional
+	Message string `json:"message,omitempty"`
+
+	// LastChecked is when the guarantee was last evaluated.
+	// +optional
+	LastChecked metav1.Time `json:"lastChecked,omitzero"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Subject",type=string,JSONPath=".spec.subject.serviceAccountName"
+// +kubebuilder:printcolumn:name="Endpoint",type=string,JSONPath=".spec.endpointRef.name"
 // +kubebuilder:printcolumn:name="Valid",type=string,JSONPath=".status.conditions[?(@.type=='ContractValid')].status"
 // +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=".status.conditions[?(@.type=='ContractValid')].reason"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=".metadata.creationTimestamp"
@@ -54,13 +212,10 @@ type AgentContractStatus struct {
 // AgentContract is the Schema for the agentcontracts API
 type AgentContract struct {
 	metav1.TypeMeta `json:",inline"`
-
 	// +optional
 	metav1.ObjectMeta `json:"metadata,omitzero"`
-
 	// +required
 	Spec AgentContractSpec `json:"spec"`
-
 	// +optional
 	Status AgentContractStatus `json:"status,omitzero"`
 }

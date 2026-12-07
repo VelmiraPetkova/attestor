@@ -1,5 +1,5 @@
 /*
-Copyright 2026.
+Copyright 2026 Velmira Georgieva.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -19,168 +19,290 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
-	"net/http"
+	"strings"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	attestorv1alpha1 "github.com/attestor/operator/api/v1alpha1"
+	attestorv1alpha1 "github.com/VelmiraPetkova/attestor/operator/api/v1alpha1"
+	"github.com/VelmiraPetkova/attestor/operator/internal/verifier"
 )
 
-// VerifyResult holds the response from the policy verifier.
-type VerifyResult struct {
-	Verified bool
-	Version  string
-	Hash     string
-	Reason   string
-}
+const (
+	// DefaultInterval is used when spec.verification.interval is not set.
+	DefaultInterval = 10 * time.Second
+	// DefaultTimeout is used when spec.verification.timeout is not set.
+	DefaultTimeout = 500 * time.Millisecond
+	// fallbackReplicas is restored when the original replica count is unknown.
+	fallbackReplicas int32 = 1
+)
 
-// AgentContractReconciler reconciles a AgentContract object
+// errInvalidEndpointRef marks an endpointRef that cannot be resolved to a resource.
+var errInvalidEndpointRef = errors.New("invalid endpointRef")
+
+// AgentContractReconciler keeps an agent's capability endpoint available only while
+// every guarantee of its AgentContract is verified.
 type AgentContractReconciler struct {
 	client.Client
-	Scheme            *runtime.Scheme
-	Recorder          record.EventRecorder
-	PolicyVerifierURL string
+	Scheme   *runtime.Scheme
+	Recorder events.EventRecorder
+	Verifier verifier.Verifier
+	// Now returns the current time; defaults to time.Now. Overridable in tests.
+	Now func() time.Time
 }
 
 // +kubebuilder:rbac:groups=attestor.io,resources=agentcontracts,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=attestor.io,resources=agentcontracts/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=attestor.io,resources=agentcontracts/finalizers,verbs=update
-// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups="*",resources="*/scale",verbs=get;update;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
+// Reconcile verifies all guarantees of a contract and withdraws or restores its endpoint.
 func (r *AgentContractReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
 	var contract attestorv1alpha1.AgentContract
 	if err := r.Get(ctx, req.NamespacedName, &contract); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	interval := durationOr(contract.Spec.Verification.Interval, DefaultInterval)
+	previous := apimeta.FindStatusCondition(contract.Status.Conditions, attestorv1alpha1.ConditionContractValid)
+	previous = previous.DeepCopy()
 
-	result, err := r.verifyPolicy(ctx)
-
-	if err != nil || !result.Verified {
-		reason, msg := policyFailReason(err, result)
-		if endpointErr := r.removeEndpoint(ctx, &contract); endpointErr != nil {
-			return ctrl.Result{}, endpointErr
+	target, scale, err := r.getScale(ctx, &contract)
+	if err != nil {
+		if !isMissingEndpoint(err) {
+			return ctrl.Result{}, err
 		}
-		r.setContractValid(ctx, &contract, metav1.ConditionFalse, reason, msg)
+		// Nothing to withdraw or restore; report and retry later.
+		r.setValid(&contract, metav1.ConditionFalse, attestorv1alpha1.ReasonEndpointNotFound,
+			fmt.Sprintf("endpoint %s %q not found: %v", contract.Spec.EndpointRef.Kind, contract.Spec.EndpointRef.Name, err))
+		if err := r.writeStatus(ctx, &contract, previous); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: interval}, nil
+	}
+
+	results, valid := r.verifyGuarantees(ctx, &contract)
+	contract.Status.Guarantees = results
+
+	if valid {
+		if err := r.restore(ctx, &contract, target, scale); err != nil {
+			return ctrl.Result{}, err
+		}
+		r.setValid(&contract, metav1.ConditionTrue, attestorv1alpha1.ReasonAllGuaranteesVerified,
+			fmt.Sprintf("%d/%d guarantees verified", len(results), len(results)))
+		if err := r.writeStatus(ctx, &contract, previous); err != nil {
+			return ctrl.Result{}, err
+		}
 	} else {
-		if endpointErr := r.ensureEndpoint(ctx, &contract); endpointErr != nil {
-			return ctrl.Result{}, endpointErr
+		reason, msg := failureSummary(results)
+		r.setValid(&contract, metav1.ConditionFalse, reason, msg)
+		// Order matters: the original replica count is persisted before scaling down, so it
+		// is never lost. If the scale-down then fails, the error makes controller-runtime
+		// retry with backoff (not after the full interval); Withdrawn is already true, so
+		// the retry re-attempts the scale-down without overwriting OriginalReplicas.
+		if !contract.Status.Endpoint.Withdrawn {
+			original := replicasOf(scale)
+			contract.Status.Endpoint = attestorv1alpha1.EndpointStatus{Withdrawn: true, OriginalReplicas: &original}
 		}
-		r.setContractValid(ctx, &contract, metav1.ConditionTrue, "AllGuaranteesVerified",
-			fmt.Sprintf("pii-access verified (hash: %s)", result.Hash))
+		if err := r.writeStatus(ctx, &contract, previous); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.withdraw(ctx, target, scale); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
-	return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	log.V(1).Info("Reconciled AgentContract", "valid", valid, "requeueAfter", interval)
+	return ctrl.Result{RequeueAfter: interval}, nil
 }
 
-// verifyPolicy calls policy-verifier with a 500ms timeout.
-// Any network error, non-200 response, or timeout returns an error (treated as unverifiable).
-func (r *AgentContractReconciler) verifyPolicy(ctx context.Context) (VerifyResult, error) {
-	type verifyResp struct {
-		Verified bool   `json:"verified"`
-		Version  string `json:"version"`
-		Hash     string `json:"hash"`
-		Reason   string `json:"reason"`
-	}
+// scaleGVK is the autoscaling/v1 Scale kind served by every /scale subresource.
+var scaleGVK = schema.GroupVersionKind{Group: "autoscaling", Version: "v1", Kind: "Scale"}
 
-	httpClient := &http.Client{Timeout: 500 * time.Millisecond}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.PolicyVerifierURL, nil)
+// getScale reads the /scale subresource of the referenced endpoint.
+// Both objects are unstructured, so any scalable kind works without registering its type.
+func (r *AgentContractReconciler) getScale(
+	ctx context.Context, contract *attestorv1alpha1.AgentContract,
+) (*unstructured.Unstructured, *unstructured.Unstructured, error) {
+	ref := contract.Spec.EndpointRef
+	gv, err := schema.ParseGroupVersion(ref.APIVersion)
 	if err != nil {
-		return VerifyResult{}, err
+		return nil, nil, fmt.Errorf("%w: apiVersion %q: %w", errInvalidEndpointRef, ref.APIVersion, err)
 	}
+	target := &unstructured.Unstructured{}
+	target.SetGroupVersionKind(gv.WithKind(ref.Kind))
+	target.SetNamespace(contract.Namespace)
+	target.SetName(ref.Name)
 
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return VerifyResult{}, fmt.Errorf("policy-verifier unreachable: %w", err)
+	scale := &unstructured.Unstructured{}
+	scale.SetGroupVersionKind(scaleGVK)
+	if err := r.SubResource("scale").Get(ctx, target, scale); err != nil {
+		return nil, nil, err
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return VerifyResult{}, fmt.Errorf("policy-verifier returned %d", resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return VerifyResult{}, fmt.Errorf("reading response: %w", err)
-	}
-
-	var vr verifyResp
-	if err := json.Unmarshal(body, &vr); err != nil {
-		return VerifyResult{}, fmt.Errorf("parsing response: %w", err)
-	}
-
-	return VerifyResult{Verified: vr.Verified, Version: vr.Version, Hash: vr.Hash, Reason: vr.Reason}, nil
+	return target, scale, nil
 }
 
-// ensureEndpoint creates the MCP Deployment (replicas=1) if absent, or patches replicas
-// back to 1 if it was scaled down.
-func (r *AgentContractReconciler) ensureEndpoint(ctx context.Context, contract *attestorv1alpha1.AgentContract) error {
-	log := logf.FromContext(ctx)
-	replicas := int32(1)
-
-	existing := &appsv1.Deployment{}
-	err := r.Get(ctx, types.NamespacedName{Name: "mcp-server", Namespace: contract.Namespace}, existing)
-
-	if apierrors.IsNotFound(err) {
-		deploy := r.buildMCPDeployment(contract, replicas)
-		if err := ctrl.SetControllerReference(contract, deploy, r.Scheme); err != nil {
-			return err
-		}
-		log.Info("creating MCP Deployment")
-		return r.Create(ctx, deploy)
+// withdraw scales the endpoint to zero. It is idempotent and re-enforces zero if
+// someone scaled the endpoint up while the contract is invalid.
+func (r *AgentContractReconciler) withdraw(
+	ctx context.Context, target, scale *unstructured.Unstructured,
+) error {
+	current := replicasOf(scale)
+	if current == 0 {
+		return nil
 	}
-	if err != nil {
+	if err := r.updateReplicas(ctx, target, scale, 0); err != nil {
 		return err
 	}
+	logf.FromContext(ctx).Info("Withdrew endpoint", "kind", target.GetKind(), "name", target.GetName(),
+		"previousReplicas", current)
+	return nil
+}
 
-	if existing.Spec.Replicas == nil || *existing.Spec.Replicas != replicas {
-		patch := client.MergeFrom(existing.DeepCopy())
-		existing.Spec.Replicas = &replicas
-		log.Info("patching MCP Deployment replicas back to 1")
-		return r.Patch(ctx, existing, patch)
+// restore brings a withdrawn endpoint back to its original replica count.
+// Endpoints that Attestor did not withdraw are left alone (e.g. scaled by an HPA or a user).
+func (r *AgentContractReconciler) restore(
+	ctx context.Context, contract *attestorv1alpha1.AgentContract,
+	target, scale *unstructured.Unstructured,
+) error {
+	if !contract.Status.Endpoint.Withdrawn {
+		return nil
+	}
+	replicas := fallbackReplicas
+	if contract.Status.Endpoint.OriginalReplicas != nil {
+		replicas = *contract.Status.Endpoint.OriginalReplicas
+	}
+	if replicasOf(scale) != replicas {
+		if err := r.updateReplicas(ctx, target, scale, replicas); err != nil {
+			return err
+		}
+		logf.FromContext(ctx).Info("Restored endpoint", "kind", target.GetKind(), "name", target.GetName(),
+			"replicas", replicas)
+	}
+	contract.Status.Endpoint = attestorv1alpha1.EndpointStatus{}
+	return nil
+}
+
+func (r *AgentContractReconciler) updateReplicas(
+	ctx context.Context, target, scale *unstructured.Unstructured, replicas int32,
+) error {
+	if err := unstructured.SetNestedField(scale.Object, int64(replicas), "spec", "replicas"); err != nil {
+		return fmt.Errorf("setting replicas on scale: %w", err)
+	}
+	if err := r.SubResource("scale").Update(ctx, target, client.WithSubResourceBody(scale)); err != nil {
+		return fmt.Errorf("scaling %s to %d: %w", target.GetName(), replicas, err)
 	}
 	return nil
 }
 
-// removeEndpoint scales the MCP Deployment to replicas=0 (preserves audit trail).
-func (r *AgentContractReconciler) removeEndpoint(ctx context.Context, contract *attestorv1alpha1.AgentContract) error {
-	existing := &appsv1.Deployment{}
-	err := r.Get(ctx, types.NamespacedName{Name: "mcp-server", Namespace: contract.Namespace}, existing)
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
+// verifyGuarantees evaluates every guarantee. A missing verifier makes every guarantee
+// unverifiable (fail-closed).
+func (r *AgentContractReconciler) verifyGuarantees(
+	ctx context.Context, contract *attestorv1alpha1.AgentContract,
+) ([]attestorv1alpha1.GuaranteeStatus, bool) {
+	timeout := durationOr(contract.Spec.Verification.Timeout, DefaultTimeout)
+	now := metav1.NewTime(r.now())
+	results := make([]attestorv1alpha1.GuaranteeStatus, 0, len(contract.Spec.Guarantees))
+	valid := true
 
-	zero := int32(0)
-	if existing.Spec.Replicas != nil && *existing.Spec.Replicas == zero {
-		return nil
+	for _, g := range contract.Spec.Guarantees {
+		res := attestorv1alpha1.GuaranteeStatus{Name: g.Name, LastChecked: now}
+		decision, err := r.evaluate(ctx, timeout, g, buildInput(contract, g))
+		switch {
+		case err != nil:
+			res.Reason = attestorv1alpha1.ReasonPolicyUnverifiable
+			res.Message = err.Error()
+		case !decision.Allow:
+			res.Reason = attestorv1alpha1.ReasonPolicyDenied
+			res.Message = decision.Reason
+		default:
+			res.Verified = true
+			res.Reason = attestorv1alpha1.ReasonPolicyVerified
+			res.Message = decision.Reason
+		}
+		valid = valid && res.Verified
+		results = append(results, res)
 	}
-
-	patch := client.MergeFrom(existing.DeepCopy())
-	existing.Spec.Replicas = &zero
-	return r.Patch(ctx, existing, patch)
+	return results, valid && len(results) > 0
 }
 
-// setContractValid calls apimeta.SetStatusCondition and emits a Kubernetes Event.
-// lastTransitionTime is only updated when the status actually changes (standard condition semantics).
-func (r *AgentContractReconciler) setContractValid(ctx context.Context, contract *attestorv1alpha1.AgentContract, status metav1.ConditionStatus, reason, message string) {
-	log := logf.FromContext(ctx)
+func (r *AgentContractReconciler) evaluate(
+	ctx context.Context, timeout time.Duration, g attestorv1alpha1.Guarantee, input verifier.Input,
+) (verifier.Decision, error) {
+	if r.Verifier == nil {
+		return verifier.Decision{}, fmt.Errorf("%w: no policy verifier configured", verifier.ErrUnverifiable)
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return r.Verifier.Verify(callCtx, g.Policy, input)
+}
 
+func buildInput(contract *attestorv1alpha1.AgentContract, g attestorv1alpha1.Guarantee) verifier.Input {
+	spec := contract.Spec
+	resources := make([]verifier.Resource, 0, len(spec.Resources))
+	for _, res := range spec.Resources {
+		resources = append(resources, verifier.Resource{Type: res.Type, Name: res.Name})
+	}
+	params := json.RawMessage(`{}`)
+	if spec.Parameters != nil && len(spec.Parameters.Raw) > 0 {
+		params = json.RawMessage(spec.Parameters.Raw)
+	}
+	capabilities := spec.Capabilities
+	if capabilities == nil {
+		capabilities = []string{}
+	}
+	return verifier.Input{
+		Contract: verifier.ContractMeta{
+			Name: contract.Name, Namespace: contract.Namespace, Generation: contract.Generation,
+		},
+		Subject: verifier.Subject{ServiceAccountName: spec.Subject.ServiceAccountName, ID: spec.Subject.ID},
+		Endpoint: verifier.Endpoint{
+			APIVersion: spec.EndpointRef.APIVersion, Kind: spec.EndpointRef.Kind, Name: spec.EndpointRef.Name,
+		},
+		Capabilities: capabilities,
+		Resources:    resources,
+		Parameters:   params,
+		Guarantee:    g.Name,
+	}
+}
+
+// failureSummary picks the condition reason: Unverifiable wins over Denied, because it
+// means Attestor could not even check.
+func failureSummary(results []attestorv1alpha1.GuaranteeStatus) (string, string) {
+	if len(results) == 0 {
+		return attestorv1alpha1.ReasonPolicyUnverifiable, "contract has no guarantees"
+	}
+	reason := attestorv1alpha1.ReasonPolicyDenied
+	failed := make([]string, 0, len(results))
+	for _, res := range results {
+		if res.Verified {
+			continue
+		}
+		if res.Reason == attestorv1alpha1.ReasonPolicyUnverifiable {
+			reason = attestorv1alpha1.ReasonPolicyUnverifiable
+		}
+		failed = append(failed, fmt.Sprintf("%s: %s", res.Name, res.Message))
+	}
+	return reason, strings.Join(failed, "; ")
+}
+
+func (r *AgentContractReconciler) setValid(
+	contract *attestorv1alpha1.AgentContract, status metav1.ConditionStatus, reason, message string,
+) {
 	apimeta.SetStatusCondition(&contract.Status.Conditions, metav1.Condition{
 		Type:               attestorv1alpha1.ConditionContractValid,
 		Status:             status,
@@ -188,87 +310,65 @@ func (r *AgentContractReconciler) setContractValid(ctx context.Context, contract
 		Message:            message,
 		ObservedGeneration: contract.Generation,
 	})
+}
 
+// writeStatus persists the status and emits an event only when the ContractValid
+// condition changed status or reason.
+func (r *AgentContractReconciler) writeStatus(
+	ctx context.Context, contract *attestorv1alpha1.AgentContract, previous *metav1.Condition,
+) error {
+	contract.Status.ObservedGeneration = contract.Generation
 	if err := r.Status().Update(ctx, contract); err != nil {
-		log.Error(err, "failed to update status")
-		return
+		return fmt.Errorf("updating status: %w", err)
 	}
 
-	if r.Recorder != nil {
-		r.Recorder.Event(contract, corev1.EventTypeNormal, reason, message)
+	current := apimeta.FindStatusCondition(contract.Status.Conditions, attestorv1alpha1.ConditionContractValid)
+	if r.Recorder == nil || current == nil {
+		return nil
 	}
+	if previous != nil && previous.Status == current.Status && previous.Reason == current.Reason {
+		return nil
+	}
+	eventType := corev1.EventTypeNormal
+	if current.Status != metav1.ConditionTrue {
+		eventType = corev1.EventTypeWarning
+	}
+	r.Recorder.Eventf(contract, nil, eventType, current.Reason, "VerifyContract", "%s", current.Message)
+	return nil
 }
 
-func (r *AgentContractReconciler) buildMCPDeployment(contract *attestorv1alpha1.AgentContract, replicas int32) *appsv1.Deployment {
-	hostPathDir := corev1.HostPathDirectory
-	return &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "mcp-server",
-			Namespace: contract.Namespace,
-			Labels:    map[string]string{"app": "mcp-server"},
-		},
-		Spec: appsv1.DeploymentSpec{
-			Replicas: &replicas,
-			Selector: &metav1.LabelSelector{
-				MatchLabels: map[string]string{"app": "mcp-server"},
-			},
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{"app": "mcp-server"},
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{
-						Name:            "mcp-server",
-						Image:           "mcp-server:latest",
-						ImagePullPolicy: corev1.PullNever,
-						Ports:           []corev1.ContainerPort{{ContainerPort: 8080}},
-						Env: []corev1.EnvVar{{
-							Name:  "MAPPING_FILE",
-							Value: "/config/mapping.yaml",
-						}},
-						VolumeMounts: []corev1.VolumeMount{
-							{Name: "data", MountPath: "/data"},
-							{Name: "config", MountPath: "/config"},
-						},
-					}},
-					Volumes: []corev1.Volume{
-						{
-							Name: "data",
-							VolumeSource: corev1.VolumeSource{
-								HostPath: &corev1.HostPathVolumeSource{
-									Path: "/model/data",
-									Type: &hostPathDir,
-								},
-							},
-						},
-						{
-							Name: "config",
-							VolumeSource: corev1.VolumeSource{
-								HostPath: &corev1.HostPathVolumeSource{
-									Path: "/model",
-									Type: &hostPathDir,
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
+// replicasOf reads spec.replicas from a Scale object; a missing value means 0.
+func replicasOf(scale *unstructured.Unstructured) int32 {
+	v, _, _ := unstructured.NestedInt64(scale.Object, "spec", "replicas")
+	return int32(v)
 }
 
-func policyFailReason(err error, result VerifyResult) (string, string) {
-	if err != nil {
-		return "PolicyUnverifiable", fmt.Sprintf("policy-verifier error: %v", err)
+func (r *AgentContractReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
 	}
-	return "PolicyDenied", fmt.Sprintf("policy denied: %s", result.Reason)
+	return time.Now()
+}
+
+func durationOr(d *metav1.Duration, fallback time.Duration) time.Duration {
+	if d == nil || d.Duration <= 0 {
+		return fallback
+	}
+	return d.Duration
+}
+
+// isMissingEndpoint reports errors meaning the referenced endpoint does not exist or
+// its kind is unknown or not scalable.
+func isMissingEndpoint(err error) bool {
+	return apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) || errors.Is(err, errInvalidEndpointRef)
 }
 
 // SetupWithManager sets up the controller with the Manager.
+// The endpoint is not owned by the contract, so it is polled via RequeueAfter
+// instead of watched.
 func (r *AgentContractReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&attestorv1alpha1.AgentContract{}).
-		Owns(&appsv1.Deployment{}).
 		Named("agentcontract").
 		Complete(r)
 }

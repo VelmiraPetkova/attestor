@@ -28,7 +28,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/attestor/operator/test/utils"
+	"github.com/VelmiraPetkova/attestor/operator/test/utils"
 )
 
 var (

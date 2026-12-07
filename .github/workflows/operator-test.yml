@@ -2,9 +2,19 @@ name: Tests
 
 on:
   push:
+    paths: ["operator/**", ".github/workflows/operator-*.yml"]
   pull_request:
+    paths: ["operator/**", ".github/workflows/operator-*.yml"]
 
 permissions: {}
+
+env:
+  # The repo-level go.work spans demo modules; build the operator on its own.
+  GOWORK: "off"
+
+defaults:
+  run:
+    working-directory: operator
 
 jobs:
   test:
@@ -21,9 +31,12 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
-          go-version-file: go.mod
+          go-version-file: operator/go.mod
 
       - name: Running Tests
         run: |
           go mod tidy
           make test
+
+      - name: Check generated code and manifests are committed
+        run: git diff --exit-code -- api config

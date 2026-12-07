@@ -7,7 +7,7 @@ domain: io
 layout:
 - go.kubebuilder.io/v4
 projectName: operator
-repo: github.com/attestor/operator
+repo: github.com/VelmiraPetkova/attestor/operator
 resources:
 - api:
     crdVersion: v1
@@ -16,6 +16,6 @@ resources:
   domain: io
   group: attestor
   kind: AgentContract
-  path: github.com/attestor/operator/api/v1alpha1
+  path: github.com/VelmiraPetkova/attestor/operator/api/v1alpha1
   version: v1alpha1
 version: "3"

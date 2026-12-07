@@ -6,4 +6,22 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: agentcontract-sample
 spec:
-  # TODO(user): Add fields here
+  subject:
+    serviceAccountName: sales-agent
+  endpointRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: sales-mcp
+  capabilities:
+    - semantic-query
+  resources:
+    - type: semantic-model
+      name: sales-v3
+  parameters:
+    region: eu
+  guarantees:
+    - name: pii-access
+      policy: attestor/pii_access
+  verification:
+    interval: 10s
+    timeout: 500ms
