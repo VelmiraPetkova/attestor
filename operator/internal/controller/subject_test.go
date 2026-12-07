@@ -23,9 +23,10 @@ import (
 )
 
 func TestTemplateServiceAccount(t *testing.T) {
+	const spec = "spec"
 	podSpec := func(fields map[string]any) *unstructured.Unstructured {
 		return &unstructured.Unstructured{Object: map[string]any{
-			"spec": map[string]any{"template": map[string]any{"spec": fields}},
+			spec: map[string]any{"template": map[string]any{spec: fields}},
 		}}
 	}
 	cases := []struct {
@@ -34,11 +35,11 @@ func TestTemplateServiceAccount(t *testing.T) {
 		want   string
 		wantOK bool
 	}{
-		{"serviceAccountName", podSpec(map[string]any{"serviceAccountName": "agent-07"}), "agent-07", true},
+		{"serviceAccountName", podSpec(map[string]any{"serviceAccountName": testAgent}), testAgent, true},
 		{"deprecated serviceAccount", podSpec(map[string]any{"serviceAccount": "legacy"}), "legacy", true},
 		{"name wins over alias", podSpec(map[string]any{"serviceAccountName": "a", "serviceAccount": "b"}), "a", true},
 		{"unset means default", podSpec(map[string]any{}), "default", true},
-		{"no pod template", &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{}}}, "", false},
+		{"no pod template", &unstructured.Unstructured{Object: map[string]any{spec: map[string]any{}}}, "", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

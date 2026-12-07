@@ -40,6 +40,9 @@ import (
 	"github.com/VelmiraPetkova/attestor/operator/internal/verifier"
 )
 
+// testAgent is the ServiceAccount the test endpoints run as.
+const testAgent = "agent-07"
+
 // fakeVerifier returns a configurable decision per policy and records the inputs it saw.
 type fakeVerifier struct {
 	mu        sync.Mutex
@@ -117,7 +120,7 @@ var _ = Describe("AgentContract Controller", func() {
 		return &attestorv1alpha1.AgentContract{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 			Spec: attestorv1alpha1.AgentContractSpec{
-				Subject:      attestorv1alpha1.Subject{ServiceAccountName: "agent-07"},
+				Subject:      attestorv1alpha1.Subject{ServiceAccountName: testAgent},
 				EndpointRef:  attestorv1alpha1.EndpointRef{APIVersion: "apps/v1", Kind: "Deployment", Name: endpoint},
 				Capabilities: []string{"semantic-query"},
 				Resources:    []attestorv1alpha1.ResourceRef{{Type: "semantic-model", Name: "sales-v3"}},
@@ -161,9 +164,9 @@ var _ = Describe("AgentContract Controller", func() {
 		}
 		contractNN = types.NamespacedName{Name: fmt.Sprintf("contract-%d", counter), Namespace: namespace}
 		deployNN = types.NamespacedName{Name: fmt.Sprintf("mcp-%d", counter), Namespace: namespace}
-		sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "agent-07", Namespace: namespace}}
+		sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: testAgent, Namespace: namespace}}
 		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, sa))).To(Succeed())
-		Expect(k8sClient.Create(ctx, newDeployment(deployNN.Name, 3, "agent-07"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, newDeployment(deployNN.Name, 3, testAgent))).To(Succeed())
 	})
 
 	// recreateDeployment replaces the endpoint with one running as another ServiceAccount.
@@ -317,7 +320,7 @@ var _ = Describe("AgentContract Controller", func() {
 		Expect(res.RequeueAfter).To(Equal(30 * time.Second))
 		Expect(fake.inputs).NotTo(BeEmpty())
 		in := fake.inputs[len(fake.inputs)-1]
-		Expect(in.Subject.ServiceAccountName).To(Equal("agent-07"))
+		Expect(in.Subject.ServiceAccountName).To(Equal(testAgent))
 		Expect(in.Subject.ID).To(Equal("spiffe://example.org/agent-07"))
 		Expect(in.Endpoint.Name).To(Equal(deployNN.Name))
 		Expect(in.Resources).To(ConsistOf(verifier.Resource{Type: "semantic-model", Name: "sales-v3"}))
@@ -343,7 +346,7 @@ var _ = Describe("AgentContract Controller", func() {
 		Expect(c.Status.Guarantees[0].Verified).To(BeTrue(), "policies still run and report")
 
 		By("restoring once the endpoint runs as the subject again")
-		recreateDeployment("agent-07")
+		recreateDeployment(testAgent)
 		reconcileOnce()
 		Expect(replicas()).To(Equal(int32(3)))
 		Expect(validCondition().Status).To(Equal(metav1.ConditionTrue))
