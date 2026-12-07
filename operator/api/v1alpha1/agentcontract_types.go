@@ -33,6 +33,16 @@ const (
 	ReasonPolicyUnverifiable    = "PolicyUnverifiable"
 	ReasonEndpointNotFound      = "EndpointNotFound"
 	ReasonPolicyVerified        = "PolicyVerified"
+
+	// ReasonSubjectVerified means the endpoint runs as the subject's ServiceAccount.
+	ReasonSubjectVerified = "SubjectVerified"
+	// ReasonSubjectNotFound means the subject's ServiceAccount does not exist.
+	ReasonSubjectNotFound = "SubjectNotFound"
+	// ReasonSubjectMismatch means the endpoint runs as a different ServiceAccount.
+	ReasonSubjectMismatch = "SubjectMismatch"
+	// ReasonSubjectUnverifiable means the endpoint's identity could not be read, or
+	// subject.id is not a Kubernetes SPIFFE ID.
+	ReasonSubjectUnverifiable = "SubjectUnverifiable"
 )
 
 // AgentContractSpec describes what an agent may do and which guarantees must hold
@@ -84,7 +94,10 @@ type Subject struct {
 	// +kubebuilder:validation:MinLength=1
 	ServiceAccountName string `json:"serviceAccountName,omitempty"`
 
-	// ID is a free-form identity, e.g. a SPIFFE ID.
+	// ID is a SPIFFE ID in the Kubernetes format
+	// spiffe://<trust-domain>/ns/<namespace>/sa/<serviceaccount>.
+	// Attestor verifies the namespace and ServiceAccount it encodes; IDs in any
+	// other format cannot be verified and withdraw the endpoint.
 	// +optional
 	// +kubebuilder:validation:MinLength=1
 	ID string `json:"id,omitempty"`
@@ -157,6 +170,10 @@ type AgentContractStatus struct {
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
+	// Subject reports whether the endpoint actually runs as the contract's subject.
+	// +optional
+	Subject SubjectStatus `json:"subject,omitzero"`
+
 	// Endpoint reports the state of the referenced endpoint.
 	// +optional
 	Endpoint EndpointStatus `json:"endpoint,omitzero"`
@@ -166,6 +183,24 @@ type AgentContractStatus struct {
 	// +listType=map
 	// +listMapKey=name
 	Guarantees []GuaranteeStatus `json:"guarantees,omitempty"`
+}
+
+// SubjectStatus is the latest result of the identity check.
+type SubjectStatus struct {
+	// Verified is true when the endpoint runs as the subject.
+	Verified bool `json:"verified"`
+
+	// Reason is a CamelCase reason, e.g. SubjectMismatch.
+	// +optional
+	Reason string `json:"reason,omitempty"`
+
+	// Message is a human-readable explanation.
+	// +optional
+	Message string `json:"message,omitempty"`
+
+	// LastChecked is when the identity was last checked.
+	// +optional
+	LastChecked metav1.Time `json:"lastChecked,omitzero"`
 }
 
 // EndpointStatus reports whether the endpoint is withdrawn.

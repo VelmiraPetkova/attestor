@@ -18,6 +18,7 @@ An `AgentContract` names an agent (`subject`), the workload that serves its capa
 hold. Every `verification.interval` (default 10s) the controller asks OPA to evaluate each
 guarantee with the contract as input:
 
+- the endpoint must run as the subject's ServiceAccount (checked by Attestor itself)
 - all guarantees allowed → endpoint serves (restored to its original replica count)
 - any guarantee denied, undefined, unreachable or timed out → endpoint scaled to 0 (fail-closed)
 
