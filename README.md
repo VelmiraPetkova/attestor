@@ -46,25 +46,26 @@ The operator reads the OPA address from `--opa-url` (or `OPA_URL`). The full API
 policy input/output contract are described in [docs/design/api-v1alpha1.md](docs/design/api-v1alpha1.md);
 example policies live in [policies/examples](policies/examples).
 
+## Demo
+
+A live demo (an MCP server over a semantic model, an agent client, OPA policies and
+break/restore scripts) lives in
+[VelmiraPetkova/attestor-demo](https://github.com/VelmiraPetkova/attestor-demo).
+It installs Attestor like any other user would; this repository contains nothing
+demo-specific.
+
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `operator/` | Kubebuilder project — `AgentContract` CRD + reconcile controller + OPA verifier |
+| `operator/` | Kubebuilder project: `AgentContract` CRD, controller, OPA verifier |
 | `policies/` | Example Rego policies for contract guarantees |
 | `docs/` | Design documents |
-| `policy-verifier/` | Legacy demo stub (superseded by OPA; moves to the demo repo) |
-| `mcp-server/` | Minimal MCP server — `semantic_query` tool over DuckDB |
-| `agent-client/` | Thin MCP poll client — shows live endpoint state every 3 s |
-| `model/` | Synthetic sales data + concept→SQL mapping |
-| `deploy/` | Kubernetes manifests |
-| `demo/` | Demo scripts (watch, break, restore, reset) |
 
 ## Status
 
-Prototype. The controller is generic (any scalable endpoint, OPA-backed guarantees).
-The demo components (`mcp-server/`, `agent-client/`, `model/`, `deploy/`) will move to a
-separate demo repository.
+Prototype. The controller is generic: any scalable endpoint, identity check for the
+subject, OPA-backed guarantees.
 
 ## License
 
