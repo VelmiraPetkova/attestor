@@ -20,17 +20,6 @@ kubeconfig
 .kube/
 kind-config*.yaml
 
-# Python
-__pycache__/
-*.pyc
-*.pyo
-.venv/
-venv/
-env/
-*.egg-info/
-dist/
-build/
-
 # Editor / OS
 .DS_Store
 .idea/
@@ -38,7 +27,3 @@ build/
 *.swp
 *.swo
 *.orig
-
-# asciinema / recordings — large files, committed separately if needed
-demo/recordings/*.cast
-demo/recordings/*.gif
